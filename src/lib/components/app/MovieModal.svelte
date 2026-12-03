@@ -21,6 +21,18 @@
   // profile) or '4k' (the Ultra 4K original-audio profile). Only meaningful for titles not yet on the server.
   let audio = $state<'original' | 'ptbr' | '4k'>('original');
 
+  // TV season / episode picker. Seasons go through seerr; single episodes go to Sonarr.
+  type PickStatus = 'available' | 'partial' | 'requested' | 'missing';
+  type PSeason = { seasonNumber: number; name: string; episodeCount: number; airDate?: string; status: PickStatus };
+  type PEpisode = { episodeNumber: number; name: string; airDate?: string; aired: boolean; status: Exclude<PickStatus, 'partial'> };
+  let seasons = $state<PSeason[] | null>(null);
+  let seasonsError = $state(false);
+  let episodes = $state<Record<number, PEpisode[] | 'loading' | 'error'>>({});
+  let open = $state<Record<number, boolean>>({});
+  let pickedSeasons = $state<number[]>([]);
+  let pickedEps = $state<string[]>([]); // "season:episode"
+  let reqForbidden = $state(false);
+
   // Report-a-problem composer state.
   let reportOpen = $state(false);
   let reportNote = $state('');
@@ -42,8 +54,16 @@
     reportSending = false;
     reportSent = false;
     reportError = '';
+    seasons = null;
+    seasonsError = false;
+    episodes = {};
+    open = {};
+    pickedSeasons = [];
+    pickedEps = [];
+    reqForbidden = false;
     if (!current) return;
     if (current.tmdbId == null) return;
+    if (current.mediaType === 'tv') void loadSeasons(current.tmdbId);
     loading = true;
     const tmdbId = current.tmdbId;
     const mediaType = current.mediaType;
@@ -103,17 +123,76 @@
     return out;
   });
 
+  async function loadSeasons(tmdbId: number) {
+    try {
+      const r = await fetch(`/api/app/tv?tmdbId=${tmdbId}`);
+      if (item?.tmdbId !== tmdbId) return;
+      if (r.ok) seasons = await r.json(); else seasonsError = true;
+    } catch { seasonsError = true; }
+  }
+
+  async function toggleOpen(season: number) {
+    open[season] = !open[season];
+    if (!open[season] || !item?.tmdbId) return;
+    const cur = episodes[season];
+    if (Array.isArray(cur) || cur === 'loading') return;
+    episodes[season] = 'loading';
+    try {
+      const r = await fetch(`/api/app/tv?tmdbId=${item.tmdbId}&season=${season}`);
+      episodes[season] = r.ok ? await r.json() : 'error';
+    } catch { episodes[season] = 'error'; }
+  }
+
+  const pickable = (st: PickStatus) => st !== 'available' && st !== 'requested';
+  const isTv = $derived(item?.mediaType === 'tv');
+  // Show the picker while anything is still missing; a fully-available show needs no picker.
+  const showPicker = $derived(isTv && !!seasons && seasons.some((s) => pickable(s.status)));
+  const pickCount = $derived(pickedSeasons.length + pickedEps.length);
+  // For shows the picker decides what's left to request, so the blanket "requested" lock is skipped.
+  const lockRequested = $derived(requested && !(item?.mediaType === 'tv' && (seasons === null || showPicker)));
+
+  function toggleSeason(n: number) {
+    pickedSeasons = pickedSeasons.includes(n) ? pickedSeasons.filter((x) => x !== n) : [...pickedSeasons, n];
+    // A whole-season pick replaces that season's single-episode picks.
+    pickedEps = pickedEps.filter((k) => !k.startsWith(`${n}:`));
+  }
+  function toggleEp(season: number, ep: number) {
+    const k = `${season}:${ep}`;
+    pickedEps = pickedEps.includes(k) ? pickedEps.filter((x) => x !== k) : [...pickedEps, k];
+  }
+  function fmtDate(d?: string) {
+    if (!d) return '';
+    const t = new Date(d);
+    return Number.isNaN(t.getTime()) ? '' : t.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  }
+
   async function request() {
     if (!item || item.tmdbId == null) return;
+    if (isTv && showPicker && pickCount === 0) return;
     busy = true;
     reqError = false;
+    reqForbidden = false;
+    const picks = isTv && showPicker
+      ? {
+          seasons: pickedSeasons,
+          episodes: pickedEps.map((k) => { const [season, episode] = k.split(':').map(Number); return { season, episode }; })
+        }
+      : {};
     try {
       const res = await fetch('/api/app/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tmdbId: item.tmdbId, mediaType: item.mediaType, audio })
+        body: JSON.stringify({ tmdbId: item.tmdbId, mediaType: item.mediaType, audio, ...picks })
       });
-      if (res.ok) { done = true; onRequested(); }
+      if (res.ok) {
+        done = true;
+        onRequested();
+        if (isTv && showPicker) {
+          // Refresh statuses so the picked rows show as requested and can't be re-picked.
+          pickedSeasons = []; pickedEps = []; episodes = {}; open = {};
+          void loadSeasons(item.tmdbId);
+        }
+      } else if (res.status === 403) reqForbidden = true;
       else reqError = true;
     } catch {
       reqError = true;
@@ -209,12 +288,77 @@
 
       <p class="status" data-available={available}>{statusLine}</p>
 
+      {#if showPicker && seasons}
+        <div class="picker" aria-label={$_('app.pickTitle')}>
+          <p class="picker-hint">{$_('app.pickHint')}</p>
+          {#each seasons as s (s.seasonNumber)}
+            {@const seasonPicked = pickedSeasons.includes(s.seasonNumber)}
+            <div class="season">
+              <div class="season-row">
+                <label class="check" class:off={!pickable(s.status)}>
+                  <input
+                    type="checkbox"
+                    checked={seasonPicked || !pickable(s.status)}
+                    disabled={!pickable(s.status) || busy}
+                    onchange={() => toggleSeason(s.seasonNumber)}
+                  />
+                  <span class="season-name">{s.name}</span>
+                  <span class="muted">· {$_('app.epCount', { values: { n: s.episodeCount } })}</span>
+                </label>
+                {#if s.status !== 'missing'}<span class="tag" data-st={s.status}>{$_(`app.pick_${s.status}`)}</span>{/if}
+                <button
+                  type="button"
+                  class="expand"
+                  aria-expanded={!!open[s.seasonNumber]}
+                  aria-label={$_('app.pickEpisodes')}
+                  onclick={() => toggleOpen(s.seasonNumber)}
+                >{open[s.seasonNumber] ? '▾' : '▸'}</button>
+              </div>
+              {#if open[s.seasonNumber]}
+                {@const eps = episodes[s.seasonNumber]}
+                <div class="eps">
+                  {#if eps === 'loading' || eps === undefined}
+                    <p class="muted">{$_('app.loading')}</p>
+                  {:else if eps === 'error'}
+                    <p class="muted">{$_('app.pickLoadError')}</p>
+                  {:else}
+                    {#each eps as e (e.episodeNumber)}
+                      {@const k = `${s.seasonNumber}:${e.episodeNumber}`}
+                      <label class="check ep" class:off={!pickable(e.status)}>
+                        <input
+                          type="checkbox"
+                          checked={seasonPicked || pickedEps.includes(k) || !pickable(e.status)}
+                          disabled={seasonPicked || !pickable(e.status) || busy}
+                          onchange={() => toggleEp(s.seasonNumber, e.episodeNumber)}
+                        />
+                        <span class="ep-num">E{e.episodeNumber}</span>
+                        <span class="ep-name">{e.name}</span>
+                        {#if e.status !== 'missing'}
+                          <span class="tag" data-st={e.status}>{$_(`app.pick_${e.status}`)}</span>
+                        {:else if !e.aired && e.airDate}
+                          <span class="muted">{$_('app.pickAirs', { values: { date: fmtDate(e.airDate) } })}</span>
+                        {/if}
+                      </label>
+                    {/each}
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {:else if isTv && seasonsError}
+        <p class="muted picker-hint">{$_('app.pickLoadError')}</p>
+      {/if}
+
       <div class="actions">
         {#if (available || onServer) && watchUrl}
           <button class="act act-watch" onclick={watch}>{$_('app.watch')}</button>
-        {:else if requested}
+        {/if}
+        {#if lockRequested}
           <button class="act act-requested" disabled>{$_('app.requestedProcessing')}</button>
-        {:else if !available && !onServer}
+        {:else if isTv && seasons === null && !seasonsError}
+          <!-- seasons still loading: hold the request button so a tap can't request every season -->
+        {:else if showPicker || (!available && !onServer && !(isTv && seasons))}
           <div class="audio-toggle" role="group" aria-label={$_('app.audioLabel')}>
             <button
               type="button"
@@ -238,12 +382,16 @@
               disabled={busy}
             >{$_('app.audio4k')}</button>
           </div>
-          <button class="act act-request" onclick={request} disabled={busy}>
-            {busy ? $_('app.loading') : $_('app.request')}
+          <button class="act act-request" onclick={request} disabled={busy || (showPicker && pickCount === 0)}>
+            {busy ? $_('app.loading')
+              : showPicker ? (pickCount ? $_('app.requestPicked', { values: { n: pickCount } }) : $_('app.pickNothing'))
+              : $_('app.request')}
           </button>
         {/if}
       </div>
       {#if reqError}<p class="req-error">{$_('app.requestError')}</p>{/if}
+      {#if reqForbidden}<p class="req-error">{$_('app.episodesNeedApproval')}</p>{/if}
+      {#if done && showPicker}<p class="picker-done">{$_('app.statusRequested')}</p>{/if}
 
       <div class="report-section">
         {#if !reportOpen}
@@ -455,7 +603,7 @@
     color: var(--sub, #8b95a7);
   }
   .status[data-available='true'] { color: var(--accent, #28e0a0); }
-  .actions { display: flex; gap: 0.6rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
   .act {
     flex: 1;
     padding: 0.85rem;
@@ -511,6 +659,40 @@
     color: var(--accent2, #36c6ff);
   }
   .audio-opt:disabled { cursor: default; }
+
+  /* TV season / episode picker */
+  .picker {
+    margin: 0 0 0.9rem;
+    border: 1px solid var(--card-brd, rgba(255, 255, 255, 0.12));
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .picker-hint { font-size: 0.8rem; color: var(--sub, #8b95a7); margin: 0; padding: 0.6rem 0.8rem; }
+  .picker-done { font-size: 0.82rem; color: var(--accent2, #36c6ff); margin: 0.6rem 0 0; }
+  .season { border-top: 1px solid var(--card-brd, rgba(255, 255, 255, 0.08)); }
+  .season-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.15rem 0.4rem 0.15rem 0.8rem; }
+  .check {
+    display: flex; align-items: center; gap: 0.5rem; flex: 1; min-width: 0;
+    padding: 0.5rem 0; font-size: 0.88rem; cursor: pointer;
+  }
+  .check input { width: 1.05rem; height: 1.05rem; accent-color: var(--accent2, #36c6ff); flex: none; }
+  .check.off { cursor: default; opacity: 0.6; }
+  .season-name { font-weight: 600; }
+  .muted { color: var(--sub, #8b95a7); font-size: 0.78rem; white-space: nowrap; }
+  .tag {
+    font-size: 0.7rem; font-weight: 700; padding: 0.15rem 0.45rem; border-radius: 999px; white-space: nowrap;
+    background: rgba(255, 255, 255, 0.07); color: var(--sub, #8b95a7);
+  }
+  .tag[data-st='available'] { color: var(--accent, #28e0a0); background: color-mix(in srgb, var(--accent, #28e0a0) 14%, transparent); }
+  .tag[data-st='requested'] { color: var(--accent2, #36c6ff); background: color-mix(in srgb, var(--accent2, #36c6ff) 14%, transparent); }
+  .expand {
+    background: none; border: 0; color: var(--sub, #8b95a7); font-size: 1rem;
+    width: 2.4rem; height: 2.4rem; cursor: pointer; flex: none;
+  }
+  .eps { padding: 0 0.8rem 0.4rem 2.35rem; }
+  .ep { padding: 0.35rem 0; }
+  .ep-num { color: var(--sub, #8b95a7); font-variant-numeric: tabular-nums; flex: none; width: 2.1rem; }
+  .ep-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* Report a problem */
   .report-section { margin-top: 1rem; }

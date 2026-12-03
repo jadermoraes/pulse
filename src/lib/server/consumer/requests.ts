@@ -5,6 +5,7 @@ import { resolveAudioProfile } from '../integrations/seerr';
 import { resolveWidget } from '../../widgets';
 import { SEERR_PATHS, type ConsumerRequest, type ConsumerRequestStatus } from './types';
 import type { ConsumerUser } from '../identity/types';
+import { requestEpisodes, episodesDownloaded, type EpisodePick } from './tv-picker';
 
 function seerrConn(db: DB): Connection | null {
   return listConnections(db).find((c) => c.type === 'seerr' && c.enabled) ?? null;
@@ -33,12 +34,13 @@ export function mapSeerrLabel(label: string): ConsumerRequestStatus {
 
 export async function createConsumerRequest(
   db: DB, consumer: Pick<ConsumerUser, 'id' | 'seerrUserId'>,
-  m: { tmdbId: number; mediaType: 'movie' | 'tv'; audio?: 'ptbr' | 'original' | '4k' }
+  m: { tmdbId: number; mediaType: 'movie' | 'tv'; audio?: 'ptbr' | 'original' | '4k'; seasons?: number[] }
 ): Promise<ConsumerRequest> {
   const seerr = seerrConn(db);
   if (!seerr) throw new Error('No seerr connection configured');
   const body: Record<string, unknown> = { mediaType: m.mediaType, mediaId: m.tmdbId, userId: consumer.seerrUserId };
-  if (m.mediaType === 'tv') body.seasons = 'all';
+  // Picked seasons when given; 'all' keeps the one-tap behaviour (chat agent, older clients).
+  if (m.mediaType === 'tv') body.seasons = m.seasons?.length ? m.seasons : 'all';
   // Audio preference → quality profile (PT-BR vs seerr's server default). Best-effort.
   const prof = await resolveAudioProfile(seerr, m.mediaType, m.audio);
   if (prof.profileId != null) {
@@ -60,6 +62,43 @@ export async function createConsumerRequest(
      values (?,?,?,?,?, 'pending', 0, ?)`
   ).run(consumer.id, seerrRequestId, m.tmdbId, m.mediaType, title, Date.now());
   return row(db.prepare('select * from consumer_requests where id=?').get(Number(info.lastInsertRowid)));
+}
+
+/**
+ * Request single episodes (Sonarr direct — seerr has no episode requests). The row has no
+ * seerr_request_id; it carries the Sonarr episode ids and flips to available when they land.
+ */
+export async function createEpisodeRequest(
+  db: DB, consumer: Pick<ConsumerUser, 'id'>,
+  m: { tmdbId: number; episodes: EpisodePick[]; audio?: 'ptbr' | 'original' | '4k' }
+): Promise<ConsumerRequest> {
+  const { title, episodeIds } = await requestEpisodes(db, m);
+  const info = db.prepare(
+    `insert into consumer_requests (consumer_id, seerr_request_id, tmdb_id, media_type, title, status, notified, created_at, sonarr_episode_ids)
+     values (?, null, ?, 'tv', ?, 'processing', 0, ?, ?)`
+  ).run(consumer.id, m.tmdbId, title, Date.now(), JSON.stringify(episodeIds));
+  return row(db.prepare('select * from consumer_requests where id=?').get(Number(info.lastInsertRowid)));
+}
+
+/**
+ * Flip episode-level rows whose Sonarr episodes all have files. Returns the rows that just
+ * became available (the caller notifies). Best-effort per row.
+ */
+export async function syncEpisodeRequests(db: DB): Promise<ConsumerRequest[]> {
+  const open = db.prepare(
+    "select * from consumer_requests where sonarr_episode_ids is not null and status != 'available'"
+  ).all() as any[];
+  const flipped: ConsumerRequest[] = [];
+  for (const r of open) {
+    try {
+      const ids = JSON.parse(r.sonarr_episode_ids) as number[];
+      if (await episodesDownloaded(db, ids)) {
+        db.prepare("update consumer_requests set status='available' where id=?").run(r.id);
+        flipped.push(row({ ...r, status: 'available' }));
+      }
+    } catch { /* this row stays as-is */ }
+  }
+  return flipped;
 }
 
 /** Refresh tracked rows from the live seerr requests widget (by seerr_request_id). Returns rows flipped to a new status. */

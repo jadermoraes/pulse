@@ -32,6 +32,27 @@ describe('jellyfin integration', () => {
     expect((r.data as any[])[0]).toMatchObject({ title: 'Apex', year: 2026, kind: 'Movie' });
   });
 
+  it('recentlyAdded orders series by newest episode, not by when the show was first added', async () => {
+    const urls: URL[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = new URL(url);
+      urls.push(u);
+      const type = u.searchParams.get('IncludeItemTypes');
+      const Items = type === 'Movie' ? [{ Name: 'Film', Type: 'Movie', Id: 'm', DateCreated: '2026-11-20T00:00:00Z' }]
+        : type === 'Series' ? [{ Name: 'Show', Type: 'Series', Id: 's', DateCreated: '2025-01-01T00:00:00Z',
+            DateLastMediaAdded: '2026-11-28T00:00:00Z' }] : [];
+      return { ok: true, status: 200, json: async () => ({ Items }) } as Response;
+    }));
+    const r = await jellyfin.widgets.recentlyAdded(conn);
+    expect(r.ok).toBe(true);
+    const series = urls.find((u) => u.searchParams.get('IncludeItemTypes') === 'Series');
+    const movies = urls.find((u) => u.searchParams.get('IncludeItemTypes') === 'Movie');
+    expect(series?.searchParams.get('SortBy')).toBe('DateLastContentAdded');
+    expect(movies?.searchParams.get('SortBy')).toBe('DateCreated');
+    // The show's new episode (11-28) is newer than the film (11-20), despite the show's old DateCreated.
+    expect((r.data as any[]).map((i) => i.title)).toEqual(['Show', 'Film']);
+  });
+
   it('recentlyAdded builds image path when ImageTags.Primary exists', async () => {
     mockFetch({ '/Items': { Items: [{
       Name: 'Apex', ProductionYear: 2026, Type: 'Movie', Id: 'item1',

@@ -30,11 +30,21 @@ export const jellyfin: Integration = {
   widgets: {
     async recentlyAdded(conn): Promise<WidgetResult> {
       try {
-        const d = await getJson(api(conn, '/Items', {
-          Recursive: 'true', IncludeItemTypes: 'Movie,Series', SortBy: 'DateCreated',
-          SortOrder: 'Descending', Limit: '20', Fields: 'ProductionYear,ImageTags'
+        // Two queries: a Series' DateCreated is when the show was first added, so a new
+        // episode never bumps it. DateLastContentAdded tracks the newest episode instead.
+        const query = (type: string, sortBy: string) => getJson(api(conn, '/Items', {
+          Recursive: 'true', IncludeItemTypes: type, SortBy: sortBy,
+          SortOrder: 'Descending', Limit: '20', Fields: 'ProductionYear,ImageTags,DateCreated,DateLastMediaAdded'
         }));
-        return { ok: true, data: (d.Items ?? []).map((i: any) => ({
+        const [movies, series] = await Promise.all([
+          query('Movie', 'DateCreated'),
+          query('Series', 'DateLastContentAdded')
+        ]);
+        // Merge newest-first so the admin grid stays chronological across both types.
+        const addedAt = (i: any) => Date.parse(i.DateLastMediaAdded ?? i.DateCreated ?? '') || 0;
+        const items = [...(movies.Items ?? []), ...(series.Items ?? [])]
+          .sort((a, b) => addedAt(b) - addedAt(a));
+        return { ok: true, data: items.map((i: any) => ({
           id: i.Id, title: i.Name, year: i.ProductionYear, kind: i.Type,
           image: i.ImageTags?.Primary
             ? `/Items/${i.Id}/Images/Primary?fillWidth=300&fillHeight=450&quality=90&tag=${i.ImageTags.Primary}`

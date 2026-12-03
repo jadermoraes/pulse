@@ -13,6 +13,7 @@ import { ingestPlays } from '../consumer/plays-ingest';
 import { ingestJellystatPlays } from '../consumer/jellystat-ingest';
 import { pollTraktHistory } from '../consumer/trakt-sync';
 import { pollStremioSync } from '../consumer/stremio-sync';
+import { syncEpisodeRequests } from '../consumer/requests';
 
 export interface EventRow {
   id: number; ts: number; source: string; type: string;
@@ -177,6 +178,19 @@ export async function pollEvents(db: DB): Promise<void> {
   // --- per-connection sources (downloads stalled, requests available) ---
   for (const conn of conns) {
     try {
+      if (conn.type === 'sonarr') {
+        // Episode-level requests (Sonarr direct, no seerr request to watch): notify once
+        // every picked episode has a file.
+        for (const req of await syncEpisodeRequests(db)) {
+          const tracked = db.prepare('select notified from consumer_requests where id=?').get(req.id) as { notified: number } | undefined;
+          if (tracked && !tracked.notified) {
+            await notifyConsumer(db, req.consumerId, {
+              title: 'Ready to watch', body: `${req.title} is now available`, url: '/app/requests'
+            }).catch(() => { /* notify best-effort */ });
+            db.prepare('update consumer_requests set notified=1 where id=?').run(req.id);
+          }
+        }
+      }
       if (conn.type === 'radarr' || conn.type === 'sonarr') {
         const r = await resolveWidget(db, conn.id, 'queue');
         if (r.ok && Array.isArray(r.data)) {

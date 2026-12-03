@@ -376,6 +376,10 @@ export function migrate(db: DB): void {
     db.exec('ALTER TABLE consumer_sessions ADD COLUMN ip TEXT');
   if (!hasCol('consumer_sessions', 'user_agent'))
     db.exec('ALTER TABLE consumer_sessions ADD COLUMN user_agent TEXT');
+  // Episode-level TV requests go straight to Sonarr (seerr has no episode requests), so the
+  // row carries the Sonarr episode ids (JSON array) instead of a seerr_request_id.
+  if (!hasCol('consumer_requests', 'sonarr_episode_ids'))
+    db.exec('ALTER TABLE consumer_requests ADD COLUMN sonarr_episode_ids TEXT');
 
   // One-time migration: re-encrypt any plaintext secrets in place.
   // Rows already encrypted start with 'v1:' and are skipped (idempotent).

@@ -26,6 +26,12 @@ services:
       # admin surface returns a plain 404 there. The internal/admin hostname is unaffected.
       # Leave unset for a LAN-only deployment.
       - PULSE_PUBLIC_HOST=${PULSE_PUBLIC_HOST:-}
+      # Public URLs for viewer-clicked links (Watch / Request / See more). Without these the
+      # links fall back to each connection's LAN baseUrl, which is dead off the LAN.
+      # See src/lib/server/public-url.ts.
+      - PULSE_PUBLIC_JELLYFIN_URL=${PULSE_PUBLIC_JELLYFIN_URL:-}
+      - PULSE_PUBLIC_PLEX_URL=${PULSE_PUBLIC_PLEX_URL:-}
+      - PULSE_PUBLIC_SEERR_URL=${PULSE_PUBLIC_SEERR_URL:-}
       - PULSE_TRAKT_CLIENT_ID=${PULSE_TRAKT_CLIENT_ID:-}
       - PULSE_TRAKT_CLIENT_SECRET=${PULSE_TRAKT_CLIENT_SECRET:-}
     volumes:
